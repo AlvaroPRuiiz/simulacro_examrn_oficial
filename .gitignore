@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Caches
+.pytest_cache/
+.ruff_cache/
+.venv
+models/
+.env
