@@ -38,7 +38,8 @@ def predecir(entrada: CitaEntrada, modelo: ModeloCargado | None = None) -> Predi
     """Predice el riesgo de una cita."""
     if modelo is None:
         modelo = cargar_modelo()
-    probabilidad = _probabilidades(preprocesar(entrada), modelo)[0]
+    # Una sola fila: [0] es esa fila y [1] la probabilidad de la clase 1 (falta), como en clase
+    probabilidad = round(float(modelo.pipeline.predict_proba(preprocesar(entrada))[0][1]), 3)
     return _salida(probabilidad, modelo)
 
 

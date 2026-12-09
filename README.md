@@ -140,7 +140,7 @@ uv lock
 - Por que python-dotenv: app/config.py llama a load_dotenv() para que API_KEY se pueda poner en un fichero .env en vez de exportarla a mano. Si la libreria falta, la API ni importa.
 - Por que pytest y ruff van al grupo dev: la aplicacion no los necesita para funcionar, solo los necesitas tu mientras desarrollas. Moverlos importa de verdad en el bloque D: el uv sync --no-dev de la imagen los salta y la imagen queda mas pequena. En produccion no quieres herramientas de test.
 - Que es [project.scripts]: declara un comando. entrenar = "citas.train:main" significa: cuando alguien ejecute uv run entrenar, llama a la funcion main() del modulo citas.train. Por eso el enunciado puede decir uv run entrenar como si fuera un programa instalado.
-- Que pasaria si editas pyproject a mano y no haces uv lock: el lock seguiria describiendo el proyecto viejo, uv sync --frozen (el del Docker) fallaria o instalaria otra cosa, y el test que lee uv.lock fallaria.
+- Que pasaria si editas pyproject a mano y no haces uv lock: el lock seguiria describiendo el proyecto viejo, uv sync --locked (el del Docker) fallaria o instalaria otra cosa, y el test que lee uv.lock fallaria.
 
 ### A2. Que se versiona y que no
 
@@ -628,7 +628,8 @@ def predecir(entrada: CitaEntrada, modelo: ModeloCargado | None = None) -> Predi
     """Predice el riesgo de una cita."""
     if modelo is None:
         modelo = cargar_modelo()
-    probabilidad = _probabilidades(preprocesar(entrada), modelo)[0]
+    # Una sola fila: [0] es esa fila y [1] la probabilidad de la clase 1 (falta), como en clase
+    probabilidad = round(float(modelo.pipeline.predict_proba(preprocesar(entrada))[0][1]), 3)
     return _salida(probabilidad, modelo)
 
 
@@ -665,6 +666,8 @@ return probabilidades
 ```
 
 predict_proba devuelve, por cada fila, un par [probabilidad de clase 0, probabilidad de clase 1]. La clase 1 es "falta a la cita", asi que te quedas con par[1]. Se redondea a 3 decimales y, ojo al detalle fino: el riesgo se calcula con la probabilidad YA redondeada. El test lo clava: 0,4996 se redondea a 0,5 y el riesgo debe ser alto. Si clasificaras antes de redondear, dirias medio. Por eso _probabilidades redondea primero y _salida clasifica despues.
+
+OJO con [0][1] frente a par[1]: en clase, para UNA sola fila, se escribe predict_proba(fila)[0][1]: el [0] elige la primera (y unica) fila y el [1] la probabilidad de la clase 1. Por eso predecir (una cita) usa [0][1]. Con un lote hay muchas filas y [0][1] solo daria la de la primera, asi que se recorre el resultado y de cada fila (par) se coge par[1]. Es lo mismo: par es una fila, y par[1] es lo que en una sola fila escribirias como [0][1].
 
 Y version_modelo sale de modelo.version, no de una constante: asi un modelo falso de test devuelve su version ("test") y el real devuelve la suya ("1.2.0").
 
@@ -923,28 +926,21 @@ El orden de los if importa poco aqui porque los codigos son excluyentes, pero el
 
 ## El Dockerfile
 
+Este es el Dockerfile que dio el profesor, tal cual. Es el que hay que escribir en el examen.
+
 ```dockerfile
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS builder
 WORKDIR /app
-
-# Primero solo las dependencias: esta capa se reutiliza si no cambian
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
-
-# Despues el codigo; el proyecto tambien es un paquete y hay que instalarlo
-COPY . .
-RUN uv sync --frozen --no-dev
-
-# El modelo se entrena durante la construccion de la imagen
+RUN uv sync --locked --no-dev --no-install-project
+COPY . /app
+RUN uv sync --locked --no-dev
 RUN uv run --no-sync entrenar
-
-# Usuario sin privilegios para ejecutar la API
-RUN useradd --create-home appuser && chown -R appuser:appuser /app
-USER appuser
-
+RUN useradd -m -u 1000 appuser
 ENV PATH="/app/.venv/bin:$PATH"
-
+USER appuser
 EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
 ```
@@ -952,62 +948,72 @@ CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
 ### Linea a linea
 
 ```dockerfile
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS builder
 WORKDIR /app
 ```
 
-La imagen base ya trae Python 3.12 y uv instalados, asi que no hay que instalar ninguno de los dos. slim es la variante pequena de Debian: imagen final mas ligera. WORKDIR /app hace que todo lo siguiente ocurra dentro de /app.
+La imagen base ya trae Python 3.12 y uv instalados, asi que no hay que instalar ninguno de los dos. slim es la variante pequena de Debian: imagen final mas ligera. AS builder solo le pone nombre a esta etapa; como hay una unica etapa, no cambia nada, pero se deja tal cual. WORKDIR /app hace que todo lo siguiente ocurra dentro de /app.
 
-```python
+```dockerfile
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
+```
+
+Dos variables de entorno para uv. UV_COMPILE_BYTECODE=1 compila los .py a bytecode al instalar, y asi la API arranca algo mas rapido. UV_LINK_MODE=copy hace que uv copie los ficheros en vez de enlazarlos desde su cache (dentro de Docker la cache esta en otro sistema de ficheros y los enlaces dan avisos).
+
+```dockerfile
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --locked --no-dev --no-install-project
 ```
 
-Aqui esta la idea mas importante del Docker de clase: la cache de capas. Docker construye la imagen por capas y, si una capa no ha cambiado, la reutiliza. Las dependencias cambian muy pocas veces y el codigo cambia cada vez. Copiando primero SOLO pyproject.toml y uv.lock e instalando ahi, la capa cara (descargar e instalar todas las librerias) se reutiliza en cada build mientras no toques las dependencias, aunque cambies todo el codigo. Si copiaras todo junto, cualquier cambio de una linea de codigo invalidaria tambien la capa de dependencias y cada build tardaria minutos.
+Aqui esta la idea mas importante del Docker de clase: la cache de capas. Docker construye la imagen por capas y, si una capa no ha cambiado, la reutiliza. Las dependencias cambian muy pocas veces y el codigo cambia cada vez. Copiando primero SOLO pyproject.toml y uv.lock e instalando ahi, la capa cara (descargar e instalar todas las librerias) se reutiliza en cada build mientras no toques las dependencias, aunque cambies todo el codigo.
 
-Las tres opciones: --frozen usa uv.lock tal cual, sin intentar actualizarlo (build reproducible: instala exactamente lo que dice el lock). --no-dev salta el grupo dev (pytest y ruff no van a produccion; por eso importaba moverlos en A1). --no-install-project instala solo las dependencias, no el paquete citas, porque en este punto el codigo aun no esta copiado y no habria nada que instalar.
+Las tres opciones: --locked exige que uv.lock este al dia con pyproject.toml y lo usa tal cual; si no coinciden, el build falla en vez de actualizar el lock por su cuenta (build reproducible). --no-dev salta el grupo dev (pytest y ruff no van a produccion; por eso importaba moverlos en A1). --no-install-project instala solo las dependencias, no el paquete citas, porque en este punto el codigo aun no esta copiado.
 
-```python
-COPY . .
-RUN uv sync --frozen --no-dev
+```dockerfile
+COPY . /app
+RUN uv sync --locked --no-dev
 ```
 
-Ahora si, todo el codigo. Y se repite el uv sync, esta vez sin --no-install-project, para que instale el propio paquete citas (el proyecto usa build-backend de uv y src/citas es un paquete instalable; el comando entrenar tambien se crea en este paso). Como las dependencias ya estan en cache, este sync es casi instantaneo.
+Ahora si, todo el codigo (el destino /app es el mismo WORKDIR). Y se repite el uv sync, esta vez sin --no-install-project, para que instale el propio paquete citas (el comando entrenar tambien se crea en este paso). Como las dependencias ya estan en cache, este sync es casi instantaneo.
 
-```python
+```dockerfile
 RUN uv run --no-sync entrenar
 ```
 
 El modelo se entrena DURANTE la construccion de la imagen. Es necesario porque .dockerignore excluye models/: el modelo no entra copiandolo, asi que se genera dentro. Al acabar este paso la imagen ya contiene models/modelo_citas.joblib y la API arranca con el modelo listo. --no-sync le dice a uv que no vuelva a sincronizar el entorno (acabamos de hacerlo), solo que ejecute el comando.
 
-```python
-RUN useradd --create-home appuser && chown -R appuser:appuser /app
+```dockerfile
+RUN useradd -m -u 1000 appuser
+ENV PATH="/app/.venv/bin:$PATH"
 USER appuser
 ```
 
-Por defecto un contenedor corre como root, y root dentro del contenedor es mas privilegio del que una API necesita: si alguien explota un fallo de la aplicacion, mejor que no sea root. Se crea un usuario normal, se le da la propiedad de /app (para que pueda leer el codigo, el entorno y el modelo) y se cambia a el. El orden importa y el test lo comprueba: el USER va DESPUES de entrenar, porque entrenar escribe ficheros y conviene hacerlo con los permisos ya preparados, y el usuario nuevo solo necesita leer.
+Por defecto un contenedor corre como root, y root dentro del contenedor es mas privilegio del que una API necesita: si alguien explota un fallo de la aplicacion, mejor que no sea root. Se crea un usuario normal (-m crea su carpeta personal, -u 1000 le da el identificador 1000, el habitual del primer usuario) y se cambia a el con USER. El orden importa y el test lo comprueba: el USER va DESPUES de entrenar, porque entrenar escribe ficheros (el modelo) y eso se hace como root; el usuario nuevo solo necesita leer. El ENV PATH va antes de USER y deja /app/.venv/bin delante del PATH, para poder escribir uvicorn a secas en vez de la ruta completa al entorno virtual.
 
-```python
-ENV PATH="/app/.venv/bin:$PATH"
+```dockerfile
 EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
 ```
 
-Anadir /app/.venv/bin al PATH permite escribir uvicorn a secas en vez de la ruta completa al entorno virtual. EXPOSE 8000 documenta el puerto. Y el CMD en formato exec (una lista JSON, no un texto): asi uvicorn es el proceso principal del contenedor (PID 1) y recibe las senales de parada, cosa que no pasa si lo lanzas a traves de una shell. app.main:app porque la aplicacion FastAPI esta en app/main.py y se llama app. --host 0.0.0.0 para que escuche desde fuera del contenedor (con 127.0.0.1 solo seria accesible desde dentro). Y sin --reload: eso es para desarrollar.
+EXPOSE 8000 documenta el puerto. Y el CMD en formato exec (una lista JSON, no un texto): asi uvicorn es el proceso principal del contenedor (PID 1) y recibe las senales de parada, cosa que no pasa si lo lanzas a traves de una shell. app.main:app porque la aplicacion FastAPI esta en app/main.py y se llama app. --host 0.0.0.0 para que escuche desde fuera del contenedor (con 127.0.0.1 solo seria accesible desde dentro). Y sin --reload: eso es para desarrollar.
 
 ### Los secretos no entran en la imagen
 
-Ni ENV ni ARG con la API_KEY, y .dockerignore excluye .env. La clave se pasa al arrancar el contenedor: docker run -e API_KEY=una-clave. Asi la imagen se puede compartir o subir a un registro sin filtrar nada. El .dockerignore minimo:
+Ni ENV ni ARG con la API_KEY, y .dockerignore excluye .env. La clave se pasa al arrancar el contenedor: docker run -e API_KEY=una-clave. Asi la imagen se puede compartir o subir a un registro sin filtrar nada. El .dockerignore del profesor:
 
 ```gitignore
 .venv
 .env
 models
 __pycache__
+**/__pycache__
 .git
+.pytest_cache
+.ruff_cache
 ```
 
-Que tambien acelera el build: el contexto que se manda a Docker no arrastra el entorno virtual ni el repositorio git.
+Excluye el entorno virtual, el .env con secretos, el modelo (se entrena dentro), las carpetas __pycache__ (la forma **/__pycache__ las pilla tambien en subcarpetas), el repositorio git y las caches de pytest y ruff. Tambien acelera el build: el contexto que se manda a Docker no arrastra nada de eso.
 
 Comprobacion manual que pide el enunciado (con Docker Desktop abierto):
 
